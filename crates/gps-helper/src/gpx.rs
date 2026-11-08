@@ -4,10 +4,8 @@
 //! with their `<extensions>` intact, including ones this crate knows nothing
 //! about. Output is always GPX 1.1.
 //!
-//! [`read_points`] reads trackpoints, and writes them back as one track with one
-//! segment or one route. [`read_routes`] reads routes and waypoints instead, for
-//! [`write_routes_as_tracks`] to turn into one track per route. Metadata is
-//! always ignored.
+//! [`read`] turns a GPX file into a [`Document`] of waypoints, routes and
+//! tracks, and [`write`] turns one back. Metadata is always ignored.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -20,6 +18,7 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::{QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
 
+use crate::document::{Document, Route, RoutePoint, Segment, Track};
 use crate::error::{Error, Result};
 use crate::model::{TracePoint, XmlAttribute, XmlElement, XmlNode};
 
@@ -28,6 +27,7 @@ pub const WAY_ID_NAMESPACE: &str = "https://github.com/gps-helper/gps-helper";
 
 const WAY_ID_PREFIX: &str = "gh";
 const WAY_ID_LOCAL_NAME: &str = "way_id";
+const GARMIN_PREFIX: &str = "gpxx";
 const GARMIN_NAMESPACE: &str = "http://www.garmin.com/xmlschemas/GpxExtensions/v3";
 const GPX_NAMESPACE: &str = "http://www.topografix.com/GPX/1/1";
 const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
@@ -44,42 +44,11 @@ pub fn has_any_way_id(points: &[TracePoint]) -> bool {
     points.iter().any(|p| p.way_id.is_some())
 }
 
-/// The routes and waypoints of a GPX file.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[non_exhaustive]
-pub struct RouteFile {
-    /// The file's waypoints.
-    pub waypoints: Vec<TracePoint>,
-    /// The file's routes.
-    pub routes: Vec<Route>,
-}
-
-/// A route, flattened into the path it follows.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[non_exhaustive]
-pub struct Route {
-    /// The route's name, if it has one.
-    pub name: Option<String>,
-    /// How many `<rtept>` via-points the route has.
-    pub via_point_count: usize,
-    /// The via-points and Garmin shape points in order, with only coordinates
-    /// set. Consecutive points at the same position are merged.
-    pub points: Vec<TracePoint>,
-}
-
 // --- Reading -----------------------------------------------------------------
 
-/// Reads all trackpoints in a GPX file, across all tracks and segments.
-pub fn load_points(path: impl AsRef<Path>) -> Result<Vec<TracePoint>> {
-    load_with(path.as_ref(), read_points)
-}
-
-/// Reads all routes and waypoints in a GPX file.
-pub fn load_routes(path: impl AsRef<Path>) -> Result<RouteFile> {
-    load_with(path.as_ref(), read_routes)
-}
-
-fn load_with<T>(path: &Path, read: impl FnOnce(BufReader<File>) -> Result<T>) -> Result<T> {
+/// Reads a GPX file.
+pub fn load(path: impl AsRef<Path>) -> Result<Document> {
+    let path = path.as_ref();
     let file = File::open(path).map_err(|source| io_error(path, source))?;
     read(BufReader::new(file)).map_err(|error| match error {
         Error::Io { source, .. } => io_error(path, source),
@@ -87,24 +56,19 @@ fn load_with<T>(path: &Path, read: impl FnOnce(BufReader<File>) -> Result<T>) ->
     })
 }
 
-/// Reads all trackpoints from a GPX document, across all tracks and segments.
+/// Reads the waypoints, routes and tracks of a GPX document.
 ///
 /// Fields that can't be parsed cause an error, except `<time>` (devices write
 /// many odd formats, so an unreadable time just becomes `None`) and the way ID
 /// (an unreadable one means the point is not aligned). Times with no UTC offset
 /// are taken as UTC, as the GPX specification requires.
-pub fn read_points(reader: impl BufRead) -> Result<Vec<TracePoint>> {
-    Parser::new(reader).document(Parser::root_children)
-}
-
-/// Reads all routes and waypoints from a GPX document.
 ///
-/// Devices that calculate a route store the road geometry between via-points as
-/// Garmin `<gpxx:rpt>` shape points, which become part of [`Route::points`]. A
-/// route without them has only its via-points, so the path it describes is
-/// straight lines between those.
-pub fn read_routes(reader: impl BufRead) -> Result<RouteFile> {
-    Parser::new(reader).document(Parser::route_root_children)
+/// Devices that calculate a route store the road geometry between route points
+/// as Garmin `<gpxx:rpt>` shape points, which become
+/// [`RoutePoint::leg_geometry`]. The `<gpxx:RoutePointExtension>` holding them
+/// is not kept, so its other children, such as `<gpxx:Subclass>`, are lost.
+pub fn read(reader: impl BufRead) -> Result<Document> {
+    Parser::new(reader).document()
 }
 
 struct Parser<R> {
@@ -153,11 +117,8 @@ impl<R: BufRead> Parser<R> {
         }
     }
 
-    fn document<T: Default>(
-        &mut self,
-        mut root_children: impl FnMut(&mut Self, &mut T) -> Result<()>,
-    ) -> Result<T> {
-        let mut content = T::default();
+    fn document(&mut self) -> Result<Document> {
+        let mut document = Document::default();
         let mut found_root = false;
         loop {
             match self.next_event()? {
@@ -166,20 +127,39 @@ impl<R: BufRead> Parser<R> {
                 }
                 Event::Start(_) => {
                     found_root = true;
-                    root_children(self, &mut content)?;
+                    self.root_children(&mut document)?;
                 }
                 Event::Empty(_) => found_root = true,
-                Event::Eof if found_root => return Ok(content),
+                Event::Eof if found_root => return Ok(document),
                 Event::Eof => return Err(Error::InvalidGpx("no root element".into())),
                 _ => {}
             }
         }
     }
 
-    fn root_children(&mut self, points: &mut Vec<TracePoint>) -> Result<()> {
+    fn root_children(&mut self, document: &mut Document) -> Result<()> {
         loop {
             match self.next_event()? {
-                Event::Start(e) if e.local_name().as_ref() == "trk" => self.track(points)?,
+                Event::Start(e) if e.local_name().as_ref() == "wpt" => {
+                    let mut point = point_from_attributes(&e)?;
+                    self.point_children(&mut point)?;
+                    document.waypoints.push(point);
+                }
+                Event::Empty(e) if e.local_name().as_ref() == "wpt" => {
+                    document.waypoints.push(point_from_attributes(&e)?);
+                }
+                Event::Start(e) if e.local_name().as_ref() == "rte" => {
+                    document.routes.push(self.route()?);
+                }
+                Event::Empty(e) if e.local_name().as_ref() == "rte" => {
+                    document.routes.push(Route::default());
+                }
+                Event::Start(e) if e.local_name().as_ref() == "trk" => {
+                    document.tracks.push(self.track()?);
+                }
+                Event::Empty(e) if e.local_name().as_ref() == "trk" => {
+                    document.tracks.push(Track::default());
+                }
                 Event::Start(e) => self.skip_element(e.name())?,
                 Event::End(_) => return Ok(()),
                 Event::Eof => return Err(self.unexpected_eof()),
@@ -188,31 +168,66 @@ impl<R: BufRead> Parser<R> {
         }
     }
 
-    fn track(&mut self, points: &mut Vec<TracePoint>) -> Result<()> {
+    fn track(&mut self) -> Result<Track> {
+        let mut track = Track::default();
         loop {
             match self.next_event()? {
-                Event::Start(e) if e.local_name().as_ref() == "trkseg" => self.segment(points)?,
+                Event::Start(e) if e.local_name().as_ref() == "name" => {
+                    track.name = non_empty(self.text()?);
+                }
+                Event::Start(e) if e.local_name().as_ref() == "trkseg" => {
+                    track.segments.push(self.segment()?);
+                }
+                Event::Empty(e) if e.local_name().as_ref() == "trkseg" => {
+                    track.segments.push(Segment::default());
+                }
                 Event::Start(e) => self.skip_element(e.name())?,
-                Event::End(_) => return Ok(()),
+                Event::End(_) => return Ok(track),
                 Event::Eof => return Err(self.unexpected_eof()),
                 _ => {}
             }
         }
     }
 
-    fn segment(&mut self, points: &mut Vec<TracePoint>) -> Result<()> {
+    fn segment(&mut self) -> Result<Segment> {
+        let mut segment = Segment::default();
         loop {
             match self.next_event()? {
                 Event::Start(e) if e.local_name().as_ref() == "trkpt" => {
                     let mut point = point_from_attributes(&e)?;
                     self.point_children(&mut point)?;
-                    points.push(point);
+                    segment.points.push(point);
                 }
                 Event::Empty(e) if e.local_name().as_ref() == "trkpt" => {
-                    points.push(point_from_attributes(&e)?);
+                    segment.points.push(point_from_attributes(&e)?);
                 }
                 Event::Start(e) => self.skip_element(e.name())?,
-                Event::End(_) => return Ok(()),
+                Event::End(_) => return Ok(segment),
+                Event::Eof => return Err(self.unexpected_eof()),
+                _ => {}
+            }
+        }
+    }
+
+    fn route(&mut self) -> Result<Route> {
+        let mut route = Route::default();
+        loop {
+            match self.next_event()? {
+                Event::Start(e) if e.local_name().as_ref() == "name" => {
+                    route.name = non_empty(self.text()?);
+                }
+                Event::Start(e) if e.local_name().as_ref() == "rtept" => {
+                    let mut point = point_from_attributes(&e)?;
+                    self.point_children(&mut point)?;
+                    route.points.push(route_point(point)?);
+                }
+                Event::Empty(e) if e.local_name().as_ref() == "rtept" => {
+                    route
+                        .points
+                        .push(RoutePoint::new(point_from_attributes(&e)?));
+                }
+                Event::Start(e) => self.skip_element(e.name())?,
+                Event::End(_) => return Ok(route),
                 Event::Eof => return Err(self.unexpected_eof()),
                 _ => {}
             }
@@ -242,82 +257,6 @@ impl<R: BufRead> Parser<R> {
                 "extensions" => self.extensions(point)?,
                 _ => self.skip_element(start.name())?,
             }
-        }
-    }
-
-    fn route_root_children(&mut self, file: &mut RouteFile) -> Result<()> {
-        loop {
-            match self.next_event()? {
-                Event::Start(e) if e.local_name().as_ref() == "wpt" => {
-                    let mut point = point_from_attributes(&e)?;
-                    self.point_children(&mut point)?;
-                    file.waypoints.push(point);
-                }
-                Event::Empty(e) if e.local_name().as_ref() == "wpt" => {
-                    file.waypoints.push(point_from_attributes(&e)?);
-                }
-                Event::Start(e) if e.local_name().as_ref() == "rte" => {
-                    file.routes.push(self.route()?);
-                }
-                Event::Empty(e) if e.local_name().as_ref() == "rte" => {
-                    file.routes.push(Route::default());
-                }
-                Event::Start(e) => self.skip_element(e.name())?,
-                Event::End(_) => return Ok(()),
-                Event::Eof => return Err(self.unexpected_eof()),
-                _ => {}
-            }
-        }
-    }
-
-    fn route(&mut self) -> Result<Route> {
-        let mut route = Route::default();
-        loop {
-            match self.next_event()? {
-                Event::Start(e) if e.local_name().as_ref() == "name" => {
-                    route.name = non_empty(self.text()?);
-                }
-                Event::Start(e) if e.local_name().as_ref() == "rtept" => {
-                    route.via_point_count += 1;
-                    push_distinct(&mut route.points, point_from_attributes(&e)?);
-                    self.route_point_children(&mut route)?;
-                }
-                Event::Empty(e) if e.local_name().as_ref() == "rtept" => {
-                    route.via_point_count += 1;
-                    push_distinct(&mut route.points, point_from_attributes(&e)?);
-                }
-                Event::Start(e) => self.skip_element(e.name())?,
-                Event::End(_) => return Ok(route),
-                Event::Eof => return Err(self.unexpected_eof()),
-                _ => {}
-            }
-        }
-    }
-
-    fn route_point_children(&mut self, route: &mut Route) -> Result<()> {
-        loop {
-            match self.next_event()? {
-                Event::Start(e) if e.local_name().as_ref() == "extensions" => {
-                    self.shape_points(route)?;
-                }
-                Event::Start(e) => self.skip_element(e.name())?,
-                Event::End(_) => return Ok(()),
-                Event::Eof => return Err(self.unexpected_eof()),
-                _ => {}
-            }
-        }
-    }
-
-    fn shape_points(&mut self, route: &mut Route) -> Result<()> {
-        loop {
-            let element = match self.next_event()? {
-                Event::Start(e) => self.element(&e, 1)?,
-                Event::Empty(e) => element_from_start(&self.reader, &e)?,
-                Event::End(_) => return Ok(()),
-                Event::Eof => return Err(self.unexpected_eof()),
-                _ => continue,
-            };
-            collect_shape_points(&element, &mut route.points)?;
         }
     }
 
@@ -432,9 +371,24 @@ fn point_from_attributes(start: &BytesStart) -> Result<TracePoint> {
     Ok(TracePoint::new(lat, lon))
 }
 
+/// Moves Garmin shape points out of a route point's extensions and into its
+/// leg geometry.
+fn route_point(mut point: TracePoint) -> Result<RoutePoint> {
+    let extensions = std::mem::take(&mut point.extras.extensions);
+    let mut route_point = RoutePoint::new(point);
+    for element in extensions {
+        if is_garmin(&element, "RoutePointExtension") || is_garmin(&element, "rpt") {
+            collect_shape_points(&element, &mut route_point.leg_geometry)?;
+        } else {
+            route_point.point.extras.extensions.push(element);
+        }
+    }
+    Ok(route_point)
+}
+
 /// Adds any shape points in `element` or its descendants to `points`.
 fn collect_shape_points(element: &XmlElement, points: &mut Vec<TracePoint>) -> Result<()> {
-    if element.namespace.as_deref() == Some(GARMIN_NAMESPACE) && element.local_name == "rpt" {
+    if is_garmin(element, "rpt") {
         let coordinate = |field: &str| {
             let value = element
                 .attributes
@@ -444,10 +398,7 @@ fn collect_shape_points(element: &XmlElement, points: &mut Vec<TracePoint>) -> R
             parse_float_field(field, value)?
                 .ok_or_else(|| Error::InvalidGpx(format!("rpt has no {field}")))
         };
-        push_distinct(
-            points,
-            TracePoint::new(coordinate("lat")?, coordinate("lon")?),
-        );
+        points.push(TracePoint::new(coordinate("lat")?, coordinate("lon")?));
     }
     for child in &element.children {
         if let XmlNode::Element(child) = child {
@@ -457,14 +408,8 @@ fn collect_shape_points(element: &XmlElement, points: &mut Vec<TracePoint>) -> R
     Ok(())
 }
 
-/// Adds a point unless the previous one is at the same position.
-fn push_distinct(points: &mut Vec<TracePoint>, point: TracePoint) {
-    let repeated = points
-        .last()
-        .is_some_and(|last| last.lat == point.lat && last.lon == point.lon);
-    if !repeated {
-        points.push(point);
-    }
+fn is_garmin(element: &XmlElement, local_name: &str) -> bool {
+    element.namespace.as_deref() == Some(GARMIN_NAMESPACE) && element.local_name == local_name
 }
 
 fn element_from_start<R>(reader: &NsReader<R>, start: &BytesStart) -> Result<XmlElement> {
@@ -557,51 +502,21 @@ fn parse_time(text: &str) -> Option<DateTime<FixedOffset>> {
 
 // --- Writing -----------------------------------------------------------------
 
-/// Writes points to a file as a single track with a single segment.
-pub fn save_points(path: impl AsRef<Path>, points: &[TracePoint]) -> Result<()> {
+/// Writes a document to a GPX file.
+pub fn save(path: impl AsRef<Path>, document: &Document) -> Result<()> {
     let path = path.as_ref();
-    fs::write(path, render_track(points)).map_err(|source| io_error(path, source))
+    fs::write(path, render(document)).map_err(|source| io_error(path, source))
 }
 
-/// Writes points as a single track with a single segment.
+/// Writes a document as GPX: waypoints first, then routes, then tracks, as
+/// the schema requires.
 ///
 /// [`TracePoint::extras`] are written back out, and the way ID (if any) as a
-/// `<gh:way_id>` extension. [`TracePoint::road_name`] is not stored.
-pub fn write_points(mut writer: impl Write, points: &[TracePoint]) -> Result<()> {
+/// `<gh:way_id>` extension. [`TracePoint::road_name`] is not stored. Leg
+/// geometry is written as Garmin `<gpxx:rpt>` shape points.
+pub fn write(mut writer: impl Write, document: &Document) -> Result<()> {
     writer
-        .write_all(render_track(points).as_bytes())
-        .map_err(stream_error)
-}
-
-/// Writes points to a file as a GPX route.
-pub fn save_route(path: impl AsRef<Path>, points: &[TracePoint]) -> Result<()> {
-    let path = path.as_ref();
-    fs::write(path, render_route(points)).map_err(|source| io_error(path, source))
-}
-
-/// Writes points as a GPX route (`<rte>`/`<rtept>`), which route planners treat
-/// as via-points to fill in road geometry between.
-///
-/// Each route point is named after its road, or else its way ID, for
-/// readability in GPS apps.
-pub fn write_route(mut writer: impl Write, points: &[TracePoint]) -> Result<()> {
-    writer
-        .write_all(render_route(points).as_bytes())
-        .map_err(stream_error)
-}
-
-/// Writes routes to a file as tracks, with waypoints kept alongside them.
-pub fn save_routes_as_tracks(path: impl AsRef<Path>, file: &RouteFile) -> Result<()> {
-    let path = path.as_ref();
-    fs::write(path, render_routes_as_tracks(file)).map_err(|source| io_error(path, source))
-}
-
-/// Writes routes as tracks, one per route, with waypoints kept alongside them.
-///
-/// Apps draw a track exactly as recorded, where they may recalculate a route.
-pub fn write_routes_as_tracks(mut writer: impl Write, file: &RouteFile) -> Result<()> {
-    writer
-        .write_all(render_routes_as_tracks(file).as_bytes())
+        .write_all(render(document).as_bytes())
         .map_err(stream_error)
 }
 
@@ -620,16 +535,27 @@ fn stream_error(source: io::Error) -> Error {
 /// `None` is the default namespace.
 type Scope = Vec<(Option<String>, String)>;
 
-fn root_scope(points: &[TracePoint]) -> Scope {
-    let mut scope: Scope = vec![
-        (None, GPX_NAMESPACE.to_owned()),
-        (Some(WAY_ID_PREFIX.to_owned()), WAY_ID_NAMESPACE.to_owned()),
-        (Some("xsi".to_owned()), XSI_NAMESPACE.to_owned()),
-    ];
-    for point in points {
+fn root_scope(document: &Document, legs: &[Option<XmlElement>]) -> Scope {
+    let points = || {
+        let route_points = document.routes.iter().flat_map(|r| &r.points);
+        document
+            .waypoints
+            .iter()
+            .chain(route_points.map(|p| &p.point))
+            .chain(document.track_points())
+    };
+    let mut scope: Scope = vec![(None, GPX_NAMESPACE.to_owned())];
+    if points().any(|p| p.way_id.is_some()) {
+        scope.push((Some(WAY_ID_PREFIX.to_owned()), WAY_ID_NAMESPACE.to_owned()));
+    }
+    scope.push((Some("xsi".to_owned()), XSI_NAMESPACE.to_owned()));
+    for point in points() {
         for extension in &point.extras.extensions {
             hoist_prefixes(extension, &mut scope);
         }
+    }
+    for leg in legs.iter().flatten() {
+        hoist_prefixes(leg, &mut scope);
     }
     scope
 }
@@ -680,19 +606,84 @@ fn push_namespace_declaration(out: &mut String, prefix: Option<&str>, namespace:
     }
 }
 
-fn render_track(points: &[TracePoint]) -> String {
-    let mut scope = root_scope(points);
+fn render(document: &Document) -> String {
+    // Built up front so their namespace can be declared on the root.
+    let legs: Vec<Option<XmlElement>> = document
+        .routes
+        .iter()
+        .flat_map(|route| &route.points)
+        .map(|p| (!p.leg_geometry.is_empty()).then(|| leg_element(&p.leg_geometry)))
+        .collect();
+    let mut scope = root_scope(document, &legs);
     let mut out = String::new();
     open_document(&mut out, &scope);
-    out.push_str("  <trk>\n    <trkseg>\n");
-    for point in points {
-        render_point(&mut out, "trkpt", point, 6, &mut scope);
+    for waypoint in &document.waypoints {
+        render_point(&mut out, "wpt", waypoint, None, 2, &mut scope);
     }
-    out.push_str("    </trkseg>\n  </trk>\n</gpx>\n");
+    let mut legs = legs.iter();
+    for route in &document.routes {
+        out.push_str("  <rte>\n");
+        if let Some(name) = &route.name {
+            push_field(&mut out, 4, "name", name);
+        }
+        for point in &route.points {
+            let leg = legs.next().and_then(Option::as_ref);
+            render_point(&mut out, "rtept", &point.point, leg, 4, &mut scope);
+        }
+        out.push_str("  </rte>\n");
+    }
+    for track in &document.tracks {
+        out.push_str("  <trk>\n");
+        if let Some(name) = &track.name {
+            push_field(&mut out, 4, "name", name);
+        }
+        for segment in &track.segments {
+            out.push_str("    <trkseg>\n");
+            for point in &segment.points {
+                render_point(&mut out, "trkpt", point, None, 6, &mut scope);
+            }
+            out.push_str("    </trkseg>\n");
+        }
+        out.push_str("  </trk>\n");
+    }
+    out.push_str("</gpx>\n");
     out
 }
 
-fn render_point(out: &mut String, tag: &str, point: &TracePoint, indent: usize, scope: &mut Scope) {
+/// Renders leg geometry as a `<gpxx:RoutePointExtension>` of shape points.
+fn leg_element(points: &[TracePoint]) -> XmlElement {
+    let garmin = |local_name: &str, attributes, children| XmlElement {
+        prefix: Some(GARMIN_PREFIX.to_owned()),
+        namespace: Some(GARMIN_NAMESPACE.to_owned()),
+        local_name: local_name.to_owned(),
+        attributes,
+        children,
+    };
+    let coordinate = |local_name: &str, value: f64| XmlAttribute {
+        prefix: None,
+        namespace: None,
+        local_name: local_name.to_owned(),
+        value: format_float(value),
+    };
+    let shape_points = points
+        .iter()
+        .map(|p| {
+            let attributes = vec![coordinate("lat", p.lat), coordinate("lon", p.lon)];
+            XmlNode::Element(garmin("rpt", attributes, Vec::new()))
+        })
+        .collect();
+    garmin("RoutePointExtension", Vec::new(), shape_points)
+}
+
+/// Writes a point, adding `leg` to its extensions if given.
+fn render_point(
+    out: &mut String,
+    tag: &str,
+    point: &TracePoint,
+    leg: Option<&XmlElement>,
+    indent: usize,
+    scope: &mut Scope,
+) {
     let extras = &point.extras;
     push_point_open(out, tag, point, indent);
     if let Some(elevation) = point.elevation {
@@ -726,9 +717,9 @@ fn render_point(out: &mut String, tag: &str, point: &TracePoint, indent: usize, 
             push_field(out, indent + 2, tag, &format_float(value));
         }
     }
-    if !extras.extensions.is_empty() || point.way_id.is_some() {
+    if !extras.extensions.is_empty() || leg.is_some() || point.way_id.is_some() {
         let _ = writeln!(out, "{:indent$}  <extensions>", "");
-        for extension in &extras.extensions {
+        for extension in extras.extensions.iter().chain(leg) {
             push_element(out, extension, scope, Some(indent + 4));
         }
         if let Some(way_id) = point.way_id {
@@ -738,59 +729,6 @@ fn render_point(out: &mut String, tag: &str, point: &TracePoint, indent: usize, 
         let _ = writeln!(out, "{:indent$}  </extensions>", "");
     }
     let _ = writeln!(out, "{:indent$}</{tag}>", "");
-}
-
-fn render_routes_as_tracks(file: &RouteFile) -> String {
-    let mut scope = root_scope(&file.waypoints);
-    let mut out = String::new();
-    open_document(&mut out, &scope);
-    for waypoint in &file.waypoints {
-        render_point(&mut out, "wpt", waypoint, 2, &mut scope);
-    }
-    for route in &file.routes {
-        out.push_str("  <trk>\n");
-        if let Some(name) = &route.name {
-            push_field(&mut out, 4, "name", name);
-        }
-        out.push_str("    <trkseg>\n");
-        for point in &route.points {
-            render_point(&mut out, "trkpt", point, 6, &mut scope);
-        }
-        out.push_str("    </trkseg>\n  </trk>\n");
-    }
-    out.push_str("</gpx>\n");
-    out
-}
-
-fn render_route(points: &[TracePoint]) -> String {
-    const INDENT: usize = 4;
-    let scope = vec![
-        (None, GPX_NAMESPACE.to_owned()),
-        (Some("xsi".to_owned()), XSI_NAMESPACE.to_owned()),
-    ];
-    let mut out = String::new();
-    open_document(&mut out, &scope);
-    out.push_str("  <rte>\n");
-    for point in points {
-        push_point_open(&mut out, "rtept", point, INDENT);
-        if let Some(elevation) = point.elevation {
-            push_field(&mut out, INDENT + 2, "ele", &format_float(elevation));
-        }
-        if let Some(name) = route_point_name(point) {
-            push_field(&mut out, INDENT + 2, "name", &name);
-        }
-        let _ = writeln!(out, "{:INDENT$}</rtept>", "");
-    }
-    out.push_str("  </rte>\n</gpx>\n");
-    out
-}
-
-fn route_point_name(point: &TracePoint) -> Option<String> {
-    match (point.road_name.as_deref(), point.way_id) {
-        (Some(name), _) if !name.is_empty() => Some(name.to_owned()),
-        (_, Some(way_id)) if way_id != 0 => Some(format!("way {way_id}")),
-        _ => None,
-    }
 }
 
 fn push_point_open(out: &mut String, tag: &str, point: &TracePoint, indent: usize) {
@@ -907,6 +845,7 @@ fn format_float(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::{route_from_points, routes_to_tracks};
 
     const WRAP_OPEN: &str = "<?xml version='1.0' encoding='UTF-8'?>
 <gpx version='1.1' creator='test' xmlns='http://www.topografix.com/GPX/1/1'
@@ -915,8 +854,20 @@ mod tests {
   <trk><trkseg>";
     const WRAP_CLOSE: &str = "</trkseg></trk></gpx>";
 
+    /// Reads a document's track points.
     fn read(xml: &str) -> Result<Vec<TracePoint>> {
-        read_points(xml.as_bytes())
+        let document = super::read(xml.as_bytes())?;
+        Ok(document.track_points().cloned().collect())
+    }
+
+    fn read_document(xml: &str) -> Document {
+        super::read(xml.as_bytes()).unwrap()
+    }
+
+    fn render_document(document: &Document) -> String {
+        let mut out = Vec::new();
+        write(&mut out, document).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     fn read_segment(body: &str) -> Vec<TracePoint> {
@@ -924,15 +875,11 @@ mod tests {
     }
 
     fn render(points: &[TracePoint]) -> String {
-        let mut out = Vec::new();
-        write_points(&mut out, points).unwrap();
-        String::from_utf8(out).unwrap()
+        render_document(&Track::from_points(points.to_vec()).into())
     }
 
     fn render_rte(points: &[TracePoint]) -> String {
-        let mut out = Vec::new();
-        write_route(&mut out, points).unwrap();
-        String::from_utf8(out).unwrap()
+        render_document(&route_from_points(points).into())
     }
 
     fn round_trip(points: &[TracePoint]) -> Vec<TracePoint> {
@@ -971,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_all_tracks_and_segments_but_not_other_points() {
+    fn track_points_cross_all_tracks_and_segments_but_no_other_points() {
         let points = read(
             "<gpx>
                <wpt lat='1' lon='1'/>
@@ -1173,7 +1120,7 @@ mod tests {
     #[test]
     fn invalid_utf8_is_an_error_not_a_panic() {
         let bytes = b"<gpx><trk><trkseg><trkpt lat='1' lon='1'><name>\xff\xfe</name></trkpt></trkseg></trk></gpx>";
-        assert!(read_points(&bytes[..]).is_err());
+        assert!(super::read(&bytes[..]).is_err());
     }
 
     #[test]
@@ -1218,6 +1165,7 @@ mod tests {
         assert!(xml.contains("<rte>"), "{xml}");
         assert!(!xml.contains("<trk>"), "{xml}");
         assert!(!xml.contains("way_id"), "{xml}");
+        assert!(!xml.contains("xmlns:gh"), "only declared when used: {xml}");
         assert_eq!(xml.matches("<rtept ").count(), 5, "{xml}");
         let names: Vec<_> = xml
             .lines()
@@ -1242,7 +1190,7 @@ mod tests {
 
     #[test]
     fn missing_file_error_names_the_path() {
-        let err = load_points("/no/such/file.gpx").unwrap_err();
+        let err = load("/no/such/file.gpx").unwrap_err();
         assert!(matches!(err, Error::Io { .. }));
         assert!(err.to_string().contains("/no/such/file.gpx"), "{err}");
     }
@@ -1253,9 +1201,10 @@ mod tests {
         let path = dir.path().join("out.gpx");
         let mut point = TracePoint::new(1.0, 2.0);
         point.way_id = Some(3);
-        save_points(&path, std::slice::from_ref(&point)).unwrap();
-        assert_eq!(load_points(&path).unwrap(), [point.clone()]);
-        save_route(&path, &[point]).unwrap();
+        let document = Document::from(Track::from_points(vec![point.clone()]));
+        save(&path, &document).unwrap();
+        assert_eq!(load(&path).unwrap(), document);
+        save(&path, &route_from_points(&[point]).into()).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("<rtept"));
     }
 
@@ -1291,44 +1240,88 @@ mod tests {
     }
 
     #[test]
-    fn routes_flatten_shape_points_in_order_and_merge_repeats() {
-        let file = read_routes(GARMIN_ROUTE.as_bytes()).unwrap();
-        let route = &file.routes[0];
+    fn route_shape_points_become_leg_geometry() {
+        let document = read_document(GARMIN_ROUTE);
+        let route = &document.routes[0];
         assert_eq!(route.name.as_deref(), Some("Coast <&> Hills"));
-        assert_eq!(route.via_point_count, 3);
-        // Only repeats in a row merge, so returning to the start is kept.
+        assert_eq!(route.points.len(), 3);
+        let start = &route.points[0];
+        assert_eq!(start.point.elevation, Some(100.0));
+        assert_eq!(start.point.extras.name.as_deref(), Some("Start"));
+        // Only gpxx shape points count, and the extension holding them is used up.
         assert_eq!(
-            coordinates(&route.points),
+            coordinates(&start.leg_geometry),
+            [(10.0, 20.0), (10.1, 20.1), (11.0, 21.0)]
+        );
+        assert!(start.point.extras.extensions.is_empty());
+        assert!(route.points[1].leg_geometry.is_empty());
+        assert_eq!(
+            coordinates(&route.path()),
             [(10.0, 20.0), (10.1, 20.1), (11.0, 21.0), (10.0, 20.0)]
         );
-        assert_eq!(route.points[0], TracePoint::new(10.0, 20.0));
     }
 
     #[test]
     fn routes_without_shape_points_or_names_still_count() {
-        let file = read_routes(GARMIN_ROUTE.as_bytes()).unwrap();
-        assert_eq!(file.routes.len(), 3);
-        assert_eq!(file.routes[1].name, None);
-        assert_eq!(file.routes[1].via_point_count, 2);
-        assert_eq!(coordinates(&file.routes[1].points), [(30.0, 40.0)]);
-        assert_eq!(file.routes[2], Route::default());
+        let document = read_document(GARMIN_ROUTE);
+        assert_eq!(document.routes.len(), 3);
+        assert_eq!(document.routes[1].name, None);
+        assert_eq!(document.routes[1].points.len(), 2);
+        assert_eq!(coordinates(&document.routes[1].path()), [(30.0, 40.0)]);
+        assert_eq!(document.routes[2], Route::default());
     }
 
     #[test]
-    fn reading_routes_keeps_waypoints_and_ignores_tracks() {
-        let file = read_routes(GARMIN_ROUTE.as_bytes()).unwrap();
-        assert_eq!(coordinates(&file.waypoints), [(1.5, 2.5), (3.5, 4.5)]);
-        assert_eq!(file.waypoints[0].extras.name.as_deref(), Some("Café & Bar"));
-        assert_eq!(file.waypoints[0].extras.symbol.as_deref(), Some("Flag"));
-        assert_eq!(read(GARMIN_ROUTE).unwrap().len(), 1);
+    fn waypoints_routes_and_tracks_are_all_read() {
+        let document = read_document(GARMIN_ROUTE);
+        assert_eq!(coordinates(&document.waypoints), [(1.5, 2.5), (3.5, 4.5)]);
+        assert_eq!(
+            document.waypoints[0].extras.name.as_deref(),
+            Some("Café & Bar")
+        );
+        assert_eq!(document.waypoints[0].extras.symbol.as_deref(), Some("Flag"));
+        assert_eq!(document.track_points().count(), 1);
+    }
+
+    #[test]
+    fn documents_round_trip() {
+        let mut document = read_document(GARMIN_ROUTE);
+        document.tracks[0].name = Some("Recorded & kept".to_owned());
+        document.tracks[0].segments.push(Segment::default());
+        document.routes[1].points[0].point.way_id = Some(8);
+        let xml = render_document(&document);
+        assert!(
+            xml.find("<wpt").unwrap() < xml.find("<rte>").unwrap()
+                && xml.find("<rte>").unwrap() < xml.find("<trk>").unwrap(),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<gpxx:rpt lat=\"10.1\" lon=\"20.1\"/>"),
+            "{xml}"
+        );
+        assert_eq!(read_document(&xml), document);
+    }
+
+    #[test]
+    fn route_point_extensions_other_than_shape_points_are_kept() {
+        let xml = "<gpx xmlns:gpxx='http://www.garmin.com/xmlschemas/GpxExtensions/v3'
+                       xmlns:trp='http://www.garmin.com/xmlschemas/TripExtensions/v1'>
+            <rte><rtept lat='1' lon='1'><extensions>
+              <trp:ViaPoint/>
+              <gpxx:rpt lat='2' lon='2'/>
+            </extensions></rtept></rte></gpx>";
+        let document = read_document(xml);
+        let point = &document.routes[0].points[0];
+        assert_eq!(coordinates(&point.leg_geometry), [(2.0, 2.0)]);
+        assert_eq!(point.point.extras.extensions.len(), 1);
+        assert_eq!(point.point.extras.extensions[0].local_name, "ViaPoint");
+        assert_eq!(read_document(&render_document(&document)), document);
     }
 
     #[test]
     fn routes_are_written_as_one_track_each_after_the_waypoints() {
-        let file = read_routes(GARMIN_ROUTE.as_bytes()).unwrap();
-        let mut out = Vec::new();
-        write_routes_as_tracks(&mut out, &file).unwrap();
-        let xml = String::from_utf8(out).unwrap();
+        let document = read_document(GARMIN_ROUTE);
+        let xml = render_document(&routes_to_tracks(&document));
 
         assert_eq!(xml.matches("<trk>").count(), 3);
         assert!(!xml.contains("<rte"));
@@ -1340,21 +1333,13 @@ mod tests {
         assert_eq!(points.len(), 5);
         assert_eq!(points[1], TracePoint::new(10.1, 20.1));
 
-        let reread = read_routes(xml.as_bytes()).unwrap();
-        assert_eq!(reread.waypoints, file.waypoints);
+        assert_eq!(read_document(&xml).waypoints, document.waypoints);
     }
 
     #[test]
     fn unnamed_routes_give_unnamed_tracks() {
-        let route = Route {
-            points: vec![TracePoint::new(1.0, 2.0)],
-            ..Route::default()
-        };
-        let file = RouteFile {
-            routes: vec![route],
-            ..RouteFile::default()
-        };
-        let xml = render_routes_as_tracks(&file);
+        let route = Route::from_points(vec![TracePoint::new(1.0, 2.0)]);
+        let xml = render_document(&routes_to_tracks(&route.into()));
         assert!(!xml.contains("<name>"));
     }
 
@@ -1386,7 +1371,7 @@ mod tests {
             (wrap("<rte><rtept lat='1' lon='1'>"), "invalid GPX"),
         ];
         for (xml, expected) in cases {
-            let error = read_routes(xml.as_bytes()).unwrap_err().to_string();
+            let error = super::read(xml.as_bytes()).unwrap_err().to_string();
             assert!(error.contains(expected), "{xml}: {error}");
         }
     }

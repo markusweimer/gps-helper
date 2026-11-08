@@ -79,7 +79,7 @@ has to work out which kind a geometry is.
 
 | Feature | GPX | KML | GeoJSON | Decision | Today (GPX) |
 |---|---|---|---|---|---|
-| Name | `name` | `name` | `properties.name` or `title` (simplestyle) | core | routes only; dropped on tracks |
+| Name | `name` | `name` | `properties.name` or `title` (simplestyle) | core | yes |
 | Description | `desc` (plain text) | `description` (may be HTML) | `properties.description` | core, with a flag for whether it is HTML | ignored |
 | Comment | `cmt` | none | none | core | points only |
 | Source | `src` | none | none | core | ignored |

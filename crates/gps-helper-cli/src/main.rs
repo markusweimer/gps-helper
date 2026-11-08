@@ -7,7 +7,10 @@ use std::time::Duration;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gps_helper::http::{HttpClient, HttpConfig};
-use gps_helper::{AlignOptions, DEFAULT_CONTEXT, Error, Progress, TracePoint, backends, gpx};
+use gps_helper::{
+    AlignOptions, DEFAULT_CONTEXT, Document, Error, Progress, Route, TracePoint, Track, backends,
+    gpx,
+};
 
 /// Snap GPS traces to OSM roads and/or simplify them by keeping only points
 /// near road changes.
@@ -142,10 +145,10 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), Failure> {
     match cli.command {
         Command::Align { io, backend } => {
-            let points = load(&io.input)?;
+            let points = track_points(&load(&io.input)?);
             let aligned = align(&points, &backend)?;
             eprintln!("Writing {} ...", io.output.display());
-            gpx::save_points(&io.output, &aligned)?;
+            save_track(&io.output, &aligned)?;
             eprintln!("Done: {} -> {} points.", points.len(), aligned.len());
         }
         Command::Simplify {
@@ -153,7 +156,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             context,
             format,
         } => {
-            let points = load(&io.input)?;
+            let points = track_points(&load(&io.input)?);
             if !gpx::has_any_way_id(&points) {
                 return Err(Failure::Usage(
                     "input has no <gh:way_id> extensions; run `gps-helper align` first or use \
@@ -165,13 +168,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Format::Route => {
                     let result = gps_helper::simplify_to_route(&points);
                     eprintln!("Writing route {} ...", io.output.display());
-                    gpx::save_route(&io.output, &result)?;
+                    save_route(&io.output, &result)?;
                     result
                 }
                 Format::Track => {
                     let result = gps_helper::simplify(&points, context.context);
                     eprintln!("Writing {} ...", io.output.display());
-                    gpx::save_points(&io.output, &result)?;
+                    save_track(&io.output, &result)?;
                     result
                 }
             };
@@ -193,19 +196,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let path_simplified = suffixed_path(base, "simplified");
             let path_route = suffixed_path(base, "route");
 
-            let recorded = load(&input)?;
-            let routes = gpx::load_routes(&input)?;
-            let path_track = (!routes.routes.is_empty()).then(|| suffixed_path(base, "track"));
+            let document = load(&input)?;
+            let path_track = (!document.routes.is_empty()).then(|| suffixed_path(base, "track"));
             if let Some(path) = &path_track {
-                save_routes_as_tracks(path, &routes)?;
+                save_routes_as_tracks(path, &document)?;
             }
             // A recorded track says where the trip really went, so it wins.
+            let recorded = track_points(&document);
             let points = if recorded.is_empty() {
-                routes
-                    .routes
-                    .iter()
-                    .flat_map(|r| r.points.clone())
-                    .collect()
+                document.routes.iter().flat_map(Route::path).collect()
             } else {
                 if path_track.is_some() {
                     eprintln!("Processing the recorded track; routes were only converted.");
@@ -215,16 +214,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let aligned = align(&points, &backend)?;
 
             eprintln!("Writing {} ...", path_aligned.display());
-            gpx::save_points(&path_aligned, &aligned)?;
+            save_track(&path_aligned, &aligned)?;
 
             eprintln!("Simplifying ...");
             let simplified = gps_helper::simplify(&aligned, context.context);
             eprintln!("Writing {} ...", path_simplified.display());
-            gpx::save_points(&path_simplified, &simplified)?;
+            save_track(&path_simplified, &simplified)?;
 
             let route = gps_helper::simplify_to_route(&aligned);
             eprintln!("Writing {} ...", path_route.display());
-            gpx::save_route(&path_route, &route)?;
+            save_route(&path_route, &route)?;
 
             eprintln!(
                 "Done: {} points -> {} aligned, {} simplified, {} route points.",
@@ -243,32 +242,45 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::RouteToTrack { input, output } => {
             let output = output.unwrap_or_else(|| suffixed_path(&input, "track"));
             eprintln!("Loading {} ...", input.display());
-            let file = gpx::load_routes(&input)?;
-            if file.routes.is_empty() {
+            let document = gpx::load(&input)?;
+            if document.routes.is_empty() {
                 return Err(Failure::Usage("input has no <rte> routes.".to_owned()));
             }
-            save_routes_as_tracks(&output, &file)?;
+            save_routes_as_tracks(&output, &document)?;
         }
     }
     Ok(())
 }
 
-fn load(path: &Path) -> Result<Vec<TracePoint>, Error> {
+fn load(path: &Path) -> Result<Document, Error> {
     eprintln!("Loading {} ...", path.display());
-    let points = gpx::load_points(path)?;
-    eprintln!("  {} points loaded.", points.len());
-    Ok(points)
+    let document = gpx::load(path)?;
+    eprintln!("  {} points loaded.", document.track_points().count());
+    Ok(document)
 }
 
-fn save_routes_as_tracks(path: &Path, file: &gpx::RouteFile) -> Result<(), Error> {
+/// All track points, across all tracks and segments.
+fn track_points(document: &Document) -> Vec<TracePoint> {
+    document.track_points().cloned().collect()
+}
+
+fn save_track(path: &Path, points: &[TracePoint]) -> Result<(), Error> {
+    gpx::save(path, &Track::from_points(points.to_vec()).into())
+}
+
+fn save_route(path: &Path, points: &[TracePoint]) -> Result<(), Error> {
+    gpx::save(path, &gps_helper::route_from_points(points).into())
+}
+
+fn save_routes_as_tracks(path: &Path, document: &Document) -> Result<(), Error> {
     eprintln!("Writing {} ...", path.display());
-    gpx::save_routes_as_tracks(path, file)?;
-    for route in &file.routes {
+    gpx::save(path, &gps_helper::routes_to_tracks(document))?;
+    for route in &document.routes {
         eprintln!(
             "{}: {} route points -> {} track points.",
             route.name.as_deref().unwrap_or("(unnamed)"),
-            route.via_point_count,
-            route.points.len()
+            route.points.len(),
+            route.path().len()
         );
     }
     Ok(())
