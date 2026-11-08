@@ -14,20 +14,37 @@ profiles need, to keep everything else intact on a same-format round trip, and
 to never lose data without saying so.
 
 The "today" column records what the current GPX reader does, so we can see
-what the refactor changes. Rows marked *(verify)* come from memory of the spec
-and still need checking against the source document.
+what the refactor changes. Rows marked *(verify)* still need checking against
+the source document. Garmin, OsmAnd and togeojson details have been checked
+against the copies listed below.
 
 ## Sources
 
+Local copies live next to this repo in `../3p/`, one folder per project.
+
 - GPX 1.1: <https://www.topografix.com/GPX/1/1/gpx.xsd>
 - GPX 1.0: <https://www.topografix.com/GPX/1/0/gpx.xsd>
+- GPX style extension (`<line>` with `color`, `opacity`, `width`):
+  `http://www.topografix.com/GPX/gpx_style/0/2`
 - Garmin GPX extensions: GpxExtensions v3, TrackPointExtension v1 and v2,
-  TripExtensions v1, all under <https://www8.garmin.com/xmlschemas/>
+  TripExtensions v1, from <https://www8.garmin.com/xmlschemas/>. Downloaded
+  2026-11-07 to `../3p/garmin-xmlschemas/`.
 - KML 2.2: OGC 07-147r2, plus Google's `gx:` extensions
   (<https://developers.google.com/kml/documentation/kmlreference>)
 - GeoJSON: RFC 7946
 - GeoJSON conventions for data the RFC lacks: togeojson
-  (<https://github.com/placemark/togeojson>) and simplestyle-spec
+  (<https://github.com/placemark/togeojson>, commit `8348f05` in
+  `../3p/togeojson/togeojson/`) and simplestyle-spec
+- OsmAnd: commit `a95c57e` in `../3p/osmand/OsmAnd/` (see [OsmAnd](#osmand))
+
+Garmin namespace URIs, which readers must match exactly (but see the OsmAnd
+note on the wrong URI it writes):
+
+| Prefix by convention | Namespace |
+|---|---|
+| `gpxx` | `http://www.garmin.com/xmlschemas/GpxExtensions/v3` |
+| `gpxtpx` | `http://www.garmin.com/xmlschemas/TrackPointExtension/v1` or `.../v2` |
+| `trp` | `http://www.garmin.com/xmlschemas/TripExtensions/v1` |
 
 ## Document structure
 
@@ -52,7 +69,7 @@ has to work out which kind a geometry is.
 |---|---|---|---|---|
 | Waypoint | `wpt` | `Placemark` with `Point` | `Feature` with `Point` | core |
 | Track (recorded path) | `trk` with `trkseg`s | `Placemark` with `LineString`, `MultiGeometry` of `LineString`s, `gx:Track` or `gx:MultiTrack` | `Feature` with `LineString` or `MultiLineString` | core |
-| Route (planned path) | `rte` with `rtept`s | no equivalent | no equivalent; togeojson writes `properties._gpxType: "rte"` *(verify)* | core. A route read from KML or GeoJSON can only come from a profile or a flag, never from the file |
+| Route (planned path) | `rte` with `rtept`s | no equivalent | no equivalent; togeojson writes `properties._gpxType: "rte"` (or `"trk"`) on lines, and nothing on waypoints | core. A route read from KML or GeoJSON can only come from a profile or a flag, never from the file |
 | Track segments | `trkseg` | `MultiGeometry` children, `gx:MultiTrack` children | `MultiLineString` parts | core |
 | Polygon / area | none | `Polygon`, `LinearRing` | `Polygon`, `MultiPolygon` | pass for now (deferred, see Decisions) |
 | 3D model, overlays, network links, tours | none | `Model`, `GroundOverlay`, `ScreenOverlay`, `PhotoOverlay`, `NetworkLink`, `gx:Tour` | none | pass |
@@ -71,7 +88,7 @@ has to work out which kind a geometry is.
 | Type / category | `type` | none (folder or style is the usual stand-in) | `properties.type` by convention | core | points only |
 | Time span | from first and last point | `TimeStamp`, `TimeSpan` | none | core | n/a |
 | Arbitrary key-value data | `extensions` | `ExtendedData/Data`, `SchemaData` | `properties` | core: a string-keyed map of typed values. GPX extensions that don't fit stay pass | pass |
-| Line color, width | Garmin `gpxx:DisplayColor` (16 named colors), OsmAnd `osmand:color`, `osmand:width` | `LineStyle/color` (`aabbggrr` hex!), `width` | simplestyle `stroke`, `stroke-width`, `stroke-opacity` | core: RGBA plus width in pixels. Garmin's named colors map to the nearest RGBA and back | pass |
+| Line color, width | Garmin `gpxx:DisplayColor` (16 named colors plus `Transparent`); OsmAnd `osmand:color`, `osmand:width`; gpx_style `<line>` with `color` (`RRGGBB`, no `#`), `opacity`, `width` (mm) | `LineStyle/color` (`aabbggrr` hex!), `width` | simplestyle `stroke`, `stroke-width`, `stroke-opacity` | core: RGBA plus width in pixels. Garmin's named colors map to the nearest RGBA and back. togeojson converts gpx_style widths at 96 dpi | pass |
 | Icon / symbol | `sym` (free text; meaning depends on the app) | `IconStyle/Icon/href` | simplestyle `marker-symbol`, `marker-color` | core as text; mapping between symbol sets belongs to profiles | points only |
 | Shared styles | none | `Style`, `StyleMap` (normal and highlight), `styleUrl` | none | resolve to each item's style when reading; KML writer can share styles again | n/a |
 
@@ -82,12 +99,12 @@ has to work out which kind a geometry is.
 | Latitude, longitude | `lat`, `lon` attributes | `lon,lat` text | `[lon, lat]` | core, f64 | yes |
 | Elevation | `ele`, meters, effectively above mean sea level | third coordinate; meaning set by `altitudeMode` | third coordinate, meters above the WGS 84 **ellipsoid** | core, with a datum tag (see below) | yes |
 | Altitude mode | none | `clampToGround`, `relativeToGround`, `absolute`, `gx:clampToSeaFloor`, `gx:relativeToSeaFloor` | none | core (only `absolute` and clamped are useful for us) | n/a |
-| Time per point | `time` (xsd:dateTime) | only in `gx:Track` (`when` list); else none | none; togeojson writes `coordTimes` or `coordinateProperties.times` *(verify)* | core | yes |
+| Time per point | `time` (xsd:dateTime) | only in `gx:Track` (`when` list); else none | none; current togeojson writes `properties.coordinateProperties.times`, an array, or an array of arrays for a `MultiLineString` (older mapbox versions wrote `coordTimes`, so read both). It writes no times for routes, and **skips points without a time**, so the array can be shorter than the coordinates | core | yes |
 | Magnetic variation, geoid height | `magvar`, `geoidheight` | none | none | core | magvar only |
 | GPS quality | `fix`, `sat`, `hdop`, `vdop`, `pdop`, `ageofdgpsdata`, `dgpsid` | none | none | core | hdop, vdop, pdop only |
 | Per-point name, desc, cmt, sym, type, links | yes (`wpt` type is shared by all points) | none inside a line | none inside a line | core | name, cmt, sym, type |
-| Speed, course | GPX 1.0 `speed`, `course`; Garmin TPX v2 `speed`, `course` *(verify `bearing`)* | `gx:angles` heading | none | core, one field each (see Decisions) | pass via extensions |
-| Heart rate, cadence, temperature, depth | Garmin TPX `hr`, `cad`, `atemp`, `wtemp`, `depth`; gpxx `Temperature`, `Depth` | `gx:Track` `ExtendedData/SchemaData/gx:SimpleArrayData` | togeojson `coordinateProperties.heart` etc. *(verify)* | core for these named fields; other sensors stay pass | pass via extensions |
+| Speed, course | GPX 1.0 `speed`, `course`; Garmin TPX v2 `speed` (m/s), `course` and `bearing` (degrees true); OsmAnd `osmand:speed`, `osmand:heading`, `osmand:bearing` | `gx:angles` heading | none | core, one field each (see Decisions) | pass via extensions |
+| Heart rate, cadence, temperature, depth | Garmin TPX v1 and v2 `hr`, `cad`, `atemp`, `wtemp`, `depth`; gpxx `Temperature`, `Depth` | `gx:Track` `ExtendedData/SchemaData/gx:SimpleArrayData` | togeojson `coordinateProperties`: `heart` for heart rate, other extensions as plural names (`cads`, `atemps`, `powers`, …), padded with `null` where a point has none | core for these named fields; other sensors stay pass | pass via extensions |
 | Map-matched OSM way | our `gh:way_id` extension | none | none | core | yes |
 | Road name from matching | none (not written) | none | none | core, in memory only | in memory |
 
@@ -100,9 +117,11 @@ most care.
 |---|---|---|---|
 | Route points | `rtept` | core | yes |
 | Via point or shaping point | Garmin `trp:ViaPoint` or `trp:ShapingPoint` on each `rtept` | core: every route point has a role (via, shaping, or unknown) | ignored |
-| Stop duration, departure time | `trp:ViaPoint/trp:StopDuration`, `trp:DepartureTime` *(verify)* | core | ignored |
-| Calculation and elevation mode | `trp:ViaPoint/trp:CalculationMode`, `trp:ElevationMode` *(verify)* | pass | ignored |
-| Transportation mode | `trp:Trip/trp:TransportationMode` on `rte` *(verify)* | core | ignored |
+| Planned times at a stop | `trp:ViaPoint/trp:ArrivalTime`, `trp:DepartureTime` (xsd:dateTime), `trp:StopDuration` (xsd:duration, e.g. `PT15M`) | core (a club drive's schedule) | ignored |
+| How to route the next leg | `trp:ViaPoint/trp:CalculationMode`: free text, examples `FasterTime`, `ShorterDistance`, `Direct (Off Road)`, `LessFuel`, `ScenicRoads`. OsmAnd: `osmand:profile` on the `rtept`, where `gap` means a straight line | core: each leg has a calculation mode, with "straight line" as a shared value (Garmin `Direct (Off Road)`, OsmAnd `gap`) | ignored |
+| Elevation mode of the next leg | `trp:ViaPoint/trp:ElevationMode`: free text, examples `Standard`, `MinimizeAscent` | pass | ignored |
+| Road to follow on the next leg | `trp:ViaPoint/trp:NamedRoad` (`Name`, `Id`, `ProductId`, where the ids refer to a Garmin map product) | pass | ignored |
+| Transportation mode | `trp:Trip/trp:TransportationMode` on `rte`: free text, examples `Automotive`, `Motorcycling`, `Walking`, `Hiking`, `Mountaineering`, `Bicyling` (sic), `TourCycling`, `MountainBiking`, `ATV`, `DirtBiking`, `Truck`, `RV` | core, mapped to and from OsmAnd's `profile` values | ignored |
 | Calculated geometry between points | Garmin `gpxx:RoutePointExtension/gpxx:rpt` | core: a polyline attached to each leg | read and flattened into points |
 | Point subclass | `gpxx:Subclass` | pass | ignored |
 | Auto-named | `gpxx:RouteExtension/gpxx:IsAutoNamed` | pass | ignored |
